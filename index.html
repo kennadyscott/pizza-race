@@ -1,0 +1,678 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Equivalent Fraction Pizza Race 🍕</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@600;700;800&family=Press+Start+2P&display=swap" rel="stylesheet">
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    height: 100%;
+    background: #2b1a0e;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: "Baloo 2", "Segoe UI", sans-serif;
+    overflow: hidden;
+  }
+  #wrap {
+    position: relative;
+    width: min(100vw, calc(100vh * 0.9 / 0.64 * 0.64 / 0.9 * 900 / 640 * 0.9));
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: auto;
+    border-radius: 12px;
+    box-shadow: 0 12px 40px rgba(0,0,0,0.6);
+    cursor: pointer;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="900" height="640"></canvas></div>
+<script>
+"use strict";
+
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const W = canvas.width, H = canvas.height;
+
+// ---------- Audio (created lazily on first user input) ----------
+let audioCtx = null;
+function ensureAudio() {
+  if (!audioCtx) {
+    try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {}
+  }
+}
+function beep(freq, dur, type, vol) {
+  if (!audioCtx) return;
+  const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+  o.type = type || "sine";
+  o.frequency.value = freq;
+  g.gain.setValueAtTime(vol || 0.15, audioCtx.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+  o.connect(g); g.connect(audioCtx.destination);
+  o.start(); o.stop(audioCtx.currentTime + dur);
+}
+function sndGood()  { beep(660, 0.12, "triangle", 0.2); setTimeout(() => beep(880, 0.18, "triangle", 0.2), 90); }
+function sndBad()   { beep(180, 0.3, "sawtooth", 0.18); }
+function sndLevel() { [523, 659, 784, 1047].forEach((f, i) => setTimeout(() => beep(f, 0.2, "triangle", 0.2), i * 120)); }
+
+// ---------- Game data ----------
+const TARGETS = [
+  { n: 1, d: 2 }, { n: 1, d: 3 }, { n: 3, d: 4 },
+];
+const CATCHES_PER_LEVEL = 5;
+const DENOMS = [2, 3, 4, 6, 8];
+const MAX_DENOM = 8;
+
+let state = "menu";          // menu | playing | levelup | gameover | win
+let level, score, lives, caught, target, pizzas, particles, floaters;
+let spawnTimer, levelUpTimer, shakeTimer;
+const paddle = { x: W / 2, w: 150, h: 48, y: H - 196, lean: 0, bounce: 0, prevX: W / 2, walk: 0 };
+const keys = {};
+
+function targetValue() { return target.n / target.d; }
+
+function resetGame() {
+  level = 0; score = 0; lives = 3;
+  startLevel();
+}
+function startLevel() {
+  target = TARGETS[level];
+  caught = 0;
+  pizzas = [];
+  particles = [];
+  floaters = [];
+  spawnTimer = 0.4;
+  shakeTimer = 0;
+}
+
+// ---------- Fraction spawning ----------
+function equivalentsOf(t) {
+  const out = [];
+  for (let k = 1; k * t.d <= MAX_DENOM; k++) {
+    if (DENOMS.includes(k * t.d)) out.push({ n: k * t.n, d: k * t.d });
+  }
+  return out;
+}
+function randomNonMatch(t) {
+  const tv = t.n / t.d;
+  for (let tries = 0; tries < 50; tries++) {
+    const d = DENOMS[Math.floor(Math.random() * DENOMS.length)];
+    const n = 1 + Math.floor(Math.random() * (d - 1));
+    if (Math.abs(n / d - tv) > 1e-9) return { n, d };
+  }
+  return { n: 1, d: 8 };
+}
+function spawnPizza() {
+  const isMatch = Math.random() < 0.45;
+  let frac;
+  if (isMatch) {
+    const eq = equivalentsOf(target);
+    frac = eq[Math.floor(Math.random() * eq.length)];
+  } else {
+    frac = randomNonMatch(target);
+  }
+  const r = 44;
+  pizzas.push({
+    x: r + 20 + Math.random() * (W - 2 * r - 40),
+    y: -r - 10,
+    r,
+    n: frac.n, d: frac.d,
+    match: isMatch,
+    vy: 120 + level * 18 + Math.random() * 50,
+    spin: (Math.random() - 0.5) * 0.8,
+    angle: Math.random() * Math.PI * 2,
+  });
+}
+
+// ---------- Drawing helpers ----------
+function drawPizza(x, y, r, n, d, angle) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(angle || 0);
+
+  // crust
+  ctx.beginPath();
+  ctx.arc(0, 0, r, 0, Math.PI * 2);
+  ctx.fillStyle = "#c8893a";
+  ctx.fill();
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = "#9c6420";
+  ctx.stroke();
+
+  const inner = r * 0.84;
+  // base cheese (the "empty" part of the model)
+  ctx.beginPath();
+  ctx.arc(0, 0, inner, 0, Math.PI * 2);
+  ctx.fillStyle = "#f7d878";
+  ctx.fill();
+
+  // shaded slices = saucy pepperoni slices showing the fraction n/d
+  const start = -Math.PI / 2;
+  const sliceAng = (Math.PI * 2) / d;
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.arc(0, 0, inner, start, start + sliceAng * n);
+  ctx.closePath();
+  ctx.fillStyle = "#e2543e";
+  ctx.fill();
+
+  // pepperoni on shaded slices
+  ctx.fillStyle = "#a32b1d";
+  for (let i = 0; i < n; i++) {
+    const a = start + sliceAng * (i + 0.5);
+    const pr = Math.max(3.5, inner * 0.42 / Math.sqrt(d));
+    ctx.beginPath();
+    ctx.arc(Math.cos(a) * inner * 0.55, Math.sin(a) * inner * 0.55, pr, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // slice dividing lines
+  ctx.strokeStyle = "rgba(120, 70, 20, 0.75)";
+  ctx.lineWidth = 2;
+  for (let i = 0; i < d; i++) {
+    const a = start + sliceAng * i;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(Math.cos(a) * inner, Math.sin(a) * inner);
+    ctx.stroke();
+  }
+  ctx.beginPath();
+  ctx.arc(0, 0, inner, 0, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.restore();
+}
+
+function drawFractionText(x, y, n, d, size, color) {
+  ctx.save();
+  ctx.fillStyle = color || "#3b2410";
+  ctx.textAlign = "center";
+  ctx.font = size + "px 'Press Start 2P', 'Baloo 2', sans-serif";
+  ctx.fillText(n, x, y - size * 0.25);
+  ctx.fillText(d, x, y + size * 0.95);
+  ctx.strokeStyle = color || "#3b2410";
+  ctx.lineWidth = Math.max(2, size / 10);
+  ctx.beginPath();
+  ctx.moveTo(x - size * 0.6, y + size * 0.08);
+  ctx.lineTo(x + size * 0.6, y + size * 0.08);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function drawBackground() {
+  // sky
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#7ec8f2");
+  g.addColorStop(0.75, "#cfeefc");
+  g.addColorStop(1, "#e8f7ff");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+
+  // chunky pixel clouds
+  ctx.fillStyle = "rgba(255,255,255,0.9)";
+  const CLOUD = ["...XXXX...", ".XXXXXXXX.", "XXXXXXXXXX"];
+  const clouds = [[90, 90], [580, 70], [400, 160], [730, 190]];
+  for (const [cx, cy] of clouds) {
+    for (let j = 0; j < CLOUD.length; j++) {
+      for (let i = 0; i < CLOUD[j].length; i++) {
+        if (CLOUD[j][i] === "X") ctx.fillRect(cx + i * 9, cy + j * 9, 9, 9);
+      }
+    }
+  }
+
+  // red-and-white checkered tablecloth counter at the bottom
+  const top = H - 44;
+  const tile = 22;
+  for (let i = 0; i * tile < W; i++) {
+    for (let j = 0; j < 2; j++) {
+      ctx.fillStyle = (i + j) % 2 === 0 ? "#d8402f" : "#fff4ee";
+      ctx.fillRect(i * tile, top + j * tile, tile, tile);
+    }
+  }
+  ctx.fillStyle = "rgba(0,0,0,0.15)";
+  ctx.fillRect(0, top, W, 4);
+
+  // Italian bunting flags along the top — stepped pixel pennants
+  for (let i = 0; i < 15; i++) {
+    const fx = i * 62 + 14;
+    ctx.fillStyle = ["#3e9651", "#ffffff", "#d8402f"][i % 3];
+    ctx.fillRect(fx, 0, 30, 10);
+    ctx.fillRect(fx + 5, 10, 20, 8);
+    ctx.fillRect(fx + 10, 18, 10, 8);
+  }
+}
+
+// ---- 8-bit delivery driver sprite ----
+const PAL = { K: "#22150c", R: "#d8402f", D: "#a32b1d", S: "#f0b98e", W: "#fff6ec", Y: "#ffd86b", B: "#2e5d9e", N: "#22477e", G: "#7a4a21" };
+const PX = 4;
+const DRIVER_TOP = [
+  ".SS..........SS.", // hands raised, holding the box
+  ".SS..........SS.",
+  ".RR..........RR.",
+  ".RR..KKKKKK..RR.",
+  ".RR.KRRRRRRK.RR.",
+  ".RR.KRYYRRRK.RR.", // cap with pizza emblem
+  ".RRKDDDDDDDDKRR.", // cap brim
+  ".RR.KSSSSSSK.RR.",
+  ".RR.KSKSSKSK.RR.", // eyes
+  ".RR.KSSSSSSK.RR.",
+  ".RR.KSKKKKSK.RR.", // smile
+  ".RR..KSSSSK..RR.",
+  ".RRKRRRRRRRRKRR.", // shoulders meet the raised arms
+  "..KRRWWWWWWRRK..", // jacket with white panel
+  "..KRRWWWWWWRRK..",
+  "..KRRWWWWWWRRK..",
+  "..KRRRWWWWRRRK..",
+  "..KDDDDDDDDDDK..", // belt
+  "..KBBBBBBBBBBK..",
+  "..KBBBBBBBBBBK..",
+];
+const LEGS_STAND = [
+  "..KBBBK..KBBBK..",
+  "..KBBBK..KBBBK..",
+  "..KBBBK..KBBBK..",
+  "..KNBBK..KBBNK..",
+  "..KBBBK..KBBBK..",
+  ".KGGGGK..KGGGGK.",
+  ".KKKKKK..KKKKKK.",
+];
+const LEGS_WALK = [
+  ".KBBBK....KBBBK.",
+  ".KBBBK....KBBBK.",
+  ".KBBBK....KBBBK.",
+  ".KNBBK....KBBNK.",
+  ".KBBBK....KBBBK.",
+  "KGGGGK....KGGGGK",
+  "KKKKKK....KKKKKK",
+];
+function drawSprite(rows, cx, top, lean) {
+  for (let j = 0; j < rows.length; j++) {
+    const row = rows[j];
+    const xoff = (rows.length - j) * lean * PX; // shear: he leans into the run
+    for (let i = 0; i < row.length; i++) {
+      const c = PAL[row[i]];
+      if (!c) continue;
+      ctx.fillStyle = c;
+      ctx.fillRect(cx - (row.length * PX) / 2 + i * PX + xoff, top + j * PX, PX, PX);
+    }
+  }
+}
+
+function drawPaddle() {
+  const feetY = H - 40;
+  const hop = paddle.bounce > 0 ? Math.sin((0.35 - paddle.bounce) / 0.35 * Math.PI) * 10 : 0;
+  const moving = Math.abs(paddle.lean) > 0.02;
+  const legs = moving && Math.floor(paddle.walk / 26) % 2 === 0 ? LEGS_WALK : LEGS_STAND;
+  const rows = DRIVER_TOP.concat(legs);
+  const top = feetY - rows.length * PX - hop;
+
+  // shadow on the counter
+  ctx.fillStyle = "rgba(0,0,0,0.2)";
+  ctx.beginPath();
+  ctx.ellipse(paddle.x, feetY + 6, paddle.w * 0.45, 7, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  drawSprite(rows, paddle.x, top, paddle.lean);
+
+  // pizza box held overhead — this is the catch zone
+  const bx = paddle.x + paddle.lean * 130, by = paddle.y - hop;
+  ctx.fillStyle = PAL.K;
+  ctx.fillRect(bx - paddle.w / 2 - 4, by - 4, paddle.w + 8, paddle.h + 8);
+  ctx.fillStyle = "#f3dcb2";
+  ctx.fillRect(bx - paddle.w / 2, by, paddle.w, paddle.h);
+  ctx.fillStyle = "#d9b67e";
+  ctx.fillRect(bx - paddle.w / 2, by, paddle.w, 12);
+  ctx.fillStyle = "#c93a28";
+  ctx.font = "12px 'Press Start 2P', 'Baloo 2', sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText("🍕PIZZA", bx, by + 36);
+}
+
+function drawHUD() {
+  // target panel
+  ctx.save();
+  ctx.fillStyle = "rgba(255, 252, 240, 0.95)";
+  roundRect(14, 36, 248, 96, 14);
+  ctx.fill();
+  ctx.strokeStyle = "#c93a28";
+  ctx.lineWidth = 3;
+  ctx.stroke();
+  ctx.fillStyle = "#7a3b12";
+  ctx.font = "10px 'Press Start 2P', 'Baloo 2', sans-serif";
+  ctx.textAlign = "left";
+  ctx.fillText("CATCH PIZZAS EQUAL TO", 26, 60);
+  drawFractionText(64, 92, target.n, target.d, 26, "#c93a28");
+  drawPizza(186, 96, 30, target.n, target.d, 0);
+  ctx.restore();
+
+  // score / level / progress
+  ctx.save();
+  ctx.fillStyle = "rgba(255, 252, 240, 0.95)";
+  roundRect(W - 240, 36, 226, 96, 14);
+  ctx.fill();
+  ctx.strokeStyle = "#3e9651";
+  ctx.lineWidth = 3;
+  ctx.stroke();
+  ctx.fillStyle = "#3b2410";
+  ctx.font = "13px 'Press Start 2P', 'Baloo 2', sans-serif";
+  ctx.textAlign = "left";
+  ctx.fillText("SCORE " + score, W - 224, 64);
+  ctx.fillText("LEVEL " + Math.min(level + 1, TARGETS.length) + "/" + TARGETS.length, W - 224, 88);
+  // lives as pizza slices
+  let hearts = "";
+  for (let i = 0; i < lives; i++) hearts += "🍕";
+  for (let i = lives; i < 3; i++) hearts += "▫️";
+  ctx.fillText(hearts, W - 224, 116);
+
+  // progress bar: pizzas caught this level
+  const bw = 100, bx = W - 124, by = 100;
+  ctx.fillStyle = "#e6d9c4";
+  roundRect(bx, by, bw, 16, 8);
+  ctx.fill();
+  ctx.fillStyle = "#3e9651";
+  if (caught > 0) {
+    roundRect(bx, by, Math.max(12, bw * Math.min(1, caught / CATCHES_PER_LEVEL)), 16, 8);
+    ctx.fill();
+  }
+  ctx.strokeStyle = "#3b2410";
+  ctx.lineWidth = 1.5;
+  roundRect(bx, by, bw, 16, 8);
+  ctx.stroke();
+  ctx.fillStyle = "#3b2410";
+  ctx.font = "9px 'Press Start 2P', 'Baloo 2', sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText(caught + "/" + CATCHES_PER_LEVEL, bx + bw / 2, by + 12.5);
+  ctx.restore();
+}
+
+// ---------- Particles & floaters ----------
+function burst(x, y, good) {
+  for (let i = 0; i < 16; i++) {
+    const a = Math.random() * Math.PI * 2, sp = 60 + Math.random() * 160;
+    particles.push({
+      x, y,
+      vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 60,
+      life: 0.7 + Math.random() * 0.4,
+      color: good ? ["#e2543e", "#f7d878", "#3e9651"][i % 3] : "#8c8c8c",
+      size: 3 + Math.random() * 4,
+    });
+  }
+}
+function floatText(x, y, text, color) {
+  floaters.push({ x, y, text, color, life: 1.1 });
+}
+
+// ---------- Update ----------
+function update(dt) {
+  if (state === "levelup") {
+    levelUpTimer -= dt;
+    if (levelUpTimer <= 0) { state = "playing"; }
+    return;
+  }
+  if (state !== "playing") return;
+
+  // paddle movement
+  const speed = 520;
+  if (keys.ArrowLeft || keys.a) paddle.x -= speed * dt;
+  if (keys.ArrowRight || keys.d) paddle.x += speed * dt;
+  paddle.x = Math.max(paddle.w / 2, Math.min(W - paddle.w / 2, paddle.x));
+
+  // driver lean follows his speed; hop timer winds down
+  const vx = (paddle.x - paddle.prevX) / dt;
+  paddle.prevX = paddle.x;
+  paddle.walk += Math.abs(vx) * dt;
+  const targetLean = Math.max(-0.16, Math.min(0.16, vx / 3200));
+  paddle.lean += (targetLean - paddle.lean) * Math.min(1, 12 * dt);
+  if (paddle.bounce > 0) paddle.bounce -= dt;
+
+  // spawn
+  spawnTimer -= dt;
+  if (spawnTimer <= 0) {
+    spawnPizza();
+    spawnTimer = Math.max(0.55, 1.35 - level * 0.1) * (0.8 + Math.random() * 0.5);
+  }
+
+  // pizzas
+  for (let i = pizzas.length - 1; i >= 0; i--) {
+    const p = pizzas[i];
+    p.y += p.vy * dt;
+    p.angle += p.spin * dt;
+
+    // caught?
+    if (p.y + p.r * 0.6 >= paddle.y && p.y < paddle.y + paddle.h &&
+        Math.abs(p.x - paddle.x) < paddle.w / 2 + p.r * 0.4) {
+      pizzas.splice(i, 1);
+      if (p.match) {
+        score += 10;
+        caught++;
+        paddle.bounce = 0.35;
+        burst(p.x, paddle.y, true);
+        floatText(p.x, paddle.y - 20, "+10  " + p.n + "/" + p.d + " = " + target.n + "/" + target.d + " ✓", "#1d7a35");
+        sndGood();
+        if (caught >= CATCHES_PER_LEVEL) {
+          level++;
+          if (level >= TARGETS.length) {
+            state = "win";
+          } else {
+            sndLevel();
+            startLevel();
+            state = "levelup";
+            levelUpTimer = 2.2;
+          }
+          return;
+        }
+      } else {
+        lives--;
+        shakeTimer = 0.35;
+        burst(p.x, paddle.y, false);
+        floatText(p.x, paddle.y - 20, p.n + "/" + p.d + " ≠ " + target.n + "/" + target.d + " ✗", "#b3261e");
+        sndBad();
+        if (lives <= 0) { state = "gameover"; shakeTimer = 0; sndBad(); return; }
+      }
+      continue;
+    }
+    // off-screen
+    if (p.y - p.r > H) pizzas.splice(i, 1);
+  }
+
+  // particles
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const pt = particles[i];
+    pt.life -= dt;
+    if (pt.life <= 0) { particles.splice(i, 1); continue; }
+    pt.vy += 420 * dt;
+    pt.x += pt.vx * dt;
+    pt.y += pt.vy * dt;
+  }
+  for (let i = floaters.length - 1; i >= 0; i--) {
+    const f = floaters[i];
+    f.life -= dt;
+    f.y -= 36 * dt;
+    if (f.life <= 0) floaters.splice(i, 1);
+  }
+  if (shakeTimer > 0) shakeTimer -= dt;
+}
+
+// ---------- Render ----------
+function render() {
+  ctx.save();
+  if (shakeTimer > 0 && state === "playing") {
+    ctx.translate((Math.random() - 0.5) * 10, (Math.random() - 0.5) * 10);
+  }
+  drawBackground();
+
+  if (state === "menu") {
+    const px = paddle.x;
+    paddle.x = W - 110;
+    drawPaddle();
+    paddle.x = px;
+    drawMenu();
+    ctx.restore();
+    return;
+  }
+
+  for (const p of pizzas) drawPizza(p.x, p.y, p.r, p.n, p.d, p.angle);
+  drawPaddle();
+
+  for (const pt of particles) {
+    ctx.globalAlpha = Math.max(0, Math.min(1, pt.life));
+    ctx.fillStyle = pt.color;
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, pt.size, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+  for (const f of floaters) {
+    ctx.globalAlpha = Math.max(0, Math.min(1, f.life));
+    ctx.fillStyle = f.color;
+    ctx.font = "bold 22px 'Baloo 2', sans-serif";
+    ctx.textAlign = "center";
+    ctx.strokeStyle = "rgba(255,255,255,0.9)";
+    ctx.lineWidth = 4;
+    ctx.strokeText(f.text, f.x, f.y);
+    ctx.fillText(f.text, f.x, f.y);
+    ctx.globalAlpha = 1;
+  }
+
+  drawHUD();
+
+  if (state === "levelup") drawBanner("Level " + (level + 1) + "!", "New target: " + target.n + "/" + target.d + " — fresh pizzas incoming!");
+  if (state === "gameover") drawEndScreen("Game Over!", "#b3261e");
+  if (state === "win") drawEndScreen("You're a Pizza Master! 🏆", "#1d7a35");
+
+  ctx.restore();
+}
+
+function drawBanner(title, sub) {
+  ctx.save();
+  ctx.fillStyle = "rgba(43, 26, 14, 0.78)";
+  roundRect(W / 2 - 290, H / 2 - 80, 580, 150, 20);
+  ctx.fill();
+  ctx.fillStyle = "#ffd86b";
+  ctx.font = "28px 'Press Start 2P', 'Baloo 2', sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText(title, W / 2, H / 2 - 16);
+  ctx.fillStyle = "#fff";
+  ctx.font = "bold 22px 'Baloo 2', sans-serif";
+  ctx.fillText(sub, W / 2, H / 2 + 32);
+  ctx.restore();
+}
+
+function drawEndScreen(title, color) {
+  ctx.save();
+  ctx.fillStyle = "rgba(43, 26, 14, 0.82)";
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = color === "#1d7a35" ? "#9be7a8" : "#ff9d8f";
+  ctx.font = "28px 'Press Start 2P', 'Baloo 2', sans-serif";
+  ctx.fillText(title, W / 2, H / 2 - 60);
+  ctx.fillStyle = "#ffd86b";
+  ctx.font = "18px 'Press Start 2P', 'Baloo 2', sans-serif";
+  ctx.fillText("FINAL SCORE " + score, W / 2, H / 2);
+  ctx.fillStyle = "#fff";
+  ctx.font = "14px 'Press Start 2P', 'Baloo 2', sans-serif";
+  ctx.fillText("CLICK OR PRESS ENTER TO PLAY AGAIN", W / 2, H / 2 + 60);
+  ctx.restore();
+}
+
+function drawMenu() {
+  ctx.save();
+  // big title pizza
+  drawPizza(W / 2, 200, 95, 3, 4, -0.3);
+  ctx.textAlign = "center";
+  ctx.font = "24px 'Press Start 2P', 'Baloo 2', sans-serif";
+  ctx.fillStyle = "#7a3b12";
+  ctx.fillText("EQUIVALENT FRACTION", W / 2 + 4, 328);
+  ctx.fillStyle = "#c93a28";
+  ctx.fillText("EQUIVALENT FRACTION", W / 2, 325);
+  ctx.font = "40px 'Press Start 2P', 'Baloo 2', sans-serif";
+  ctx.fillStyle = "#7a3b12";
+  ctx.fillText("PIZZA RACE", W / 2 + 5, 375);
+  ctx.fillStyle = "#c93a28";
+  ctx.fillText("PIZZA RACE", W / 2, 370);
+
+  ctx.fillStyle = "rgba(255, 252, 240, 0.95)";
+  roundRect(W / 2 - 320, 390, 640, 150, 16);
+  ctx.fill();
+  ctx.strokeStyle = "#c93a28";
+  ctx.lineWidth = 3;
+  ctx.stroke();
+  ctx.fillStyle = "#3b2410";
+  ctx.font = "bold 21px 'Baloo 2', sans-serif";
+  ctx.fillText("Pizzas are falling from the sky! 🍕", W / 2, 424);
+  ctx.fillText("Catch only the pizzas that show a fraction EQUAL to the target.", W / 2, 456);
+  ctx.fillText("Steer the delivery driver with ← → keys or the mouse.", W / 2, 488);
+  ctx.fillText("Wrong pizza = lose a slice of life!", W / 2, 520);
+
+  ctx.fillStyle = "#1d7a35";
+  ctx.font = "17px 'Press Start 2P', 'Baloo 2', sans-serif";
+  const blink = Math.sin(performance.now() / 300) > -0.3;
+  if (blink) ctx.fillText("CLICK OR PRESS ENTER TO START", W / 2, 580);
+  ctx.restore();
+}
+
+// ---------- Input ----------
+window.addEventListener("keydown", (e) => {
+  keys[e.key] = true;
+  ensureAudio();
+  if (e.key === "Enter" && (state === "menu" || state === "gameover" || state === "win")) {
+    resetGame();
+    state = "playing";
+  }
+  if (e.key === "ArrowLeft" || e.key === "ArrowRight") e.preventDefault();
+});
+window.addEventListener("keyup", (e) => { keys[e.key] = false; });
+
+function canvasX(e) {
+  const rect = canvas.getBoundingClientRect();
+  const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+  return (clientX - rect.left) * (W / rect.width);
+}
+canvas.addEventListener("mousemove", (e) => {
+  if (state === "playing") paddle.x = canvasX(e);
+});
+canvas.addEventListener("touchmove", (e) => {
+  e.preventDefault();
+  if (state === "playing") paddle.x = canvasX(e);
+}, { passive: false });
+canvas.addEventListener("pointerdown", () => {
+  ensureAudio();
+  if (state === "menu" || state === "gameover" || state === "win") {
+    resetGame();
+    state = "playing";
+  }
+});
+
+// ---------- Main loop ----------
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  update(dt);
+  render();
+  requestAnimationFrame(loop);
+}
+resetGame();         // initialize data so menu can render target etc.
+state = "menu";
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
